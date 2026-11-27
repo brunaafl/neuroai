@@ -1358,3 +1358,110 @@ class VanDerMeer2016Eyes(_BidsEegFmri):
         events = pd.DataFrame(rows).sort_values("start", ignore_index=True)
         events["type"] = "Stimulus"
         return events
+
+
+class Bondi2025Investigating(_BidsEegFmri):
+    """Motor EEG-fMRI: simultaneous EEG-fMRI during motor execution and imagery.
+
+    Experimental Design:
+        - Simultaneous 64-channel EEG (BrainCap MR, shared at 250 Hz) and 3T
+          Siemens Prisma fMRI (TR = 2 s), 17 participants, 3 runs each
+        - Paradigm: 22 s task blocks (2 s instruction + 4 trials of 3 s, 2 s
+          apart) alternating with 16 s rest; motor execution (ME) or imagery (MI)
+          of the left hand, right hand or right foot (clenching)
+
+    Data Format:
+        - KiltHub / figshare (doi:10.1184/R1/29264621.v1), not BIDS: only
+          preprocessed data is shared (``preprocessed_eeg/``, ``preprocessed_fmri/``)
+        - EEG: authors' preprocessing in BrainVision Analyzer 2.3 (gradient and
+          BCG artifacts removed, 0.1-70 Hz band-pass, 60 Hz notch, 250 Hz); it
+          starts at the first volume trigger (``R128``, one per volume). No raw EEG
+        - fMRI: SPM12 realigned, topup distortion correction, MNI normalised,
+          4 mm smoothing (``swr*_4D.nii``, 2 mm voxels)
+        - Events: Eeg, Fmri, Stimulus. Trials from ``S 1``-``S 6`` (marked every
+          0.5 s during the 3 s trial): ``description`` = ``rh_me``, ``rh_mi``,
+          ``lh_me``, ``lh_mi``, ``rf_me``, ``rf_mi``; ``instruction`` events
+          (``S 32`` ME, ``S 48`` MI) start each block
+    """
+
+    bibtex: tp.ClassVar[str] = """
+    @article{bondi2025investigating,
+        title={Investigating the Neurovascular Coupling Across Multiple Motor Execution and Imagery Conditions: A Whole-Brain {EEG}-Informed {fMRI} Analysis},
+        author={Bondi, Elena and Ding, Yidan and Zhang, Yingying and Maggioni, Eleonora and He, Bin},
+        journal={NeuroImage},
+        pages={121311},
+        year={2025},
+        doi={10.1016/j.neuroimage.2025.121311}
+    }
+    """
+    url: tp.ClassVar[str] = "https://kilthub.cmu.edu/articles/dataset/29264621"
+    licence: tp.ClassVar[str] = "CC-BY-NC-4.0"
+    description: tp.ClassVar[str] = (
+        "Simultaneous EEG-fMRI from 17 participants during motor execution and imagery "
+        "of the left hand, right hand and right foot."
+    )
+    FIGSHARE_FILES: tp.ClassVar[dict[str, int]] = {
+        "README.txt": 55269290,
+        "atlas.zip": 55269293,
+        "preprocessed_eeg.zip": 55245263,
+        "preprocessed_fmri.zip": 55270226,
+    }
+    TR: tp.ClassVar[float] = 2.0
+    RAW_EEG_PREPROC: tp.ClassVar[str] = "authors"  # only preprocessed EEG is shared
+    EVENTS_RELATIVE_TO_FMRI: tp.ClassVar[bool] = False  # events from the EEG markers
+    _CODES: tp.ClassVar[dict[str, str]] = {
+        "S  1": "rh_me", "S  2": "rh_mi", "S  3": "lh_me",
+        "S  4": "lh_mi", "S  5": "rf_me", "S  6": "rf_mi",
+    }  # fmt: skip
+
+    def _download(self, overwrite: bool = False) -> None:
+        import subprocess
+        import zipfile
+
+        root = self._bids_root()
+        root.mkdir(parents=True, exist_ok=True)
+        for name, file_id in self.FIGSHARE_FILES.items():
+            fp = root / name
+            url = f"https://ndownloader.figshare.com/files/{file_id}"
+            subprocess.run(["curl", "-sL", "-C", "-", "-o", str(fp), url], check=True)
+            if fp.suffix == ".zip" and (overwrite or not (root / fp.stem).exists()):
+                with zipfile.ZipFile(fp) as zf:
+                    zf.extractall(root)
+        # BIDS sidecar with the TR (not shared), read by the base class
+        (root / "task-motor_bold.json").write_text(json.dumps(dict(RepetitionTime=self.TR)))
+
+    def iter_timelines(self) -> tp.Iterator[dict[str, tp.Any]]:
+        pattern = "preprocessed_fmri/swrSubject*_func-bold_task_run-*_4D.nii"
+        for bold in sorted(self._bids_root().glob(pattern)):
+            sub, run = re.findall(r"Subject(\d+)_func-bold_task_run-(\d+)_", bold.name)[0]
+            timeline = dict(subject=sub, task="motor", run=str(int(run)))
+            if self._eeg_file(timeline) is not None:
+                yield timeline
+
+    def _bold_file(self, timeline: dict[str, tp.Any]) -> Path:
+        name = f"swrSubject{timeline['subject']}_func-bold_task_run-{int(timeline['run']):02d}_4D.nii"
+        return self._bids_root() / "preprocessed_fmri" / name
+
+    def _eeg_file(self, timeline: dict[str, tp.Any]) -> Path | None:
+        name = f"Subject{timeline['subject']}_task{timeline['run']}_preproc.vhdr"
+        fp = self._bids_root() / "preprocessed_eeg" / name
+        return fp if fp.exists() else None
+
+    def _task_events(self, timeline: dict[str, tp.Any]) -> pd.DataFrame:
+        annots = self._raw_markers(timeline)
+        desc = np.asarray([d.removeprefix("Stimulus/") for d in annots.description])
+        rows = []
+        for code, name in self._CODES.items():
+            onsets = annots.onset[desc == code]
+            if not len(onsets):
+                continue
+            # one marker every 0.5 s during a trial: a gap > 1 s starts a new trial
+            starts = np.flatnonzero(np.r_[True, np.diff(onsets) > 1.0])
+            for first, last in zip(starts, np.r_[starts[1:], len(onsets)] - 1):
+                rows.append(dict(start=onsets[first], duration=3.0, description=name))
+        for code, name in {"S 32": "instruction_me", "S 48": "instruction_mi"}.items():
+            for onset in annots.onset[desc == code]:
+                rows.append(dict(start=onset, duration=2.0, description=name))
+        events = pd.DataFrame(rows).sort_values("start").reset_index(drop=True)
+        events["type"] = "Stimulus"
+        return events
