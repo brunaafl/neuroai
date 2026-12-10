@@ -1,4 +1,9 @@
-# neuralset
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://dl.fbaipublicfiles.com/neuroai/site-media/logos/neuralset-on-dark.svg">
+    <img src="https://dl.fbaipublicfiles.com/neuroai/site-media/logos/neuralset-on-light.svg" alt="neuralset" height="80">
+  </picture>
+</p>
 
 A Python toolkit for building neuroimaging data pipelines — from raw data
 to AI-ready batched tensors.
@@ -11,13 +16,12 @@ to AI-ready batched tensors.
 
 ```bash
 pip install neuralset
+pip install neuralfetch  # optional: studies of public datasets
 ```
 
 ## Quick example
 
 ```python
-# First install study dependencies:
-# pip install neuralfetch
 import neuralset as ns
 
 # Load a study and download its data (MNE sample, ~1.6GB on first run).
@@ -60,4 +64,4 @@ restrictions that govern your use of that content.
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+This project is licensed under the MIT License. See [LICENSE](https://github.com/facebookresearch/neuroai/blob/main/neuralset-repo/LICENSE) for details.
