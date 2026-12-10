@@ -301,6 +301,40 @@ class _BidsEegFmri(study.Study):
         return pd.concat([pd.DataFrame([*eegs, fmri]), stims], ignore_index=True)
 
 
+def _resample_bold(src: Path, dst: Path, voxel_size: float = 2.0) -> None:
+    """Resample a 4D BOLD image to an isotropic ``voxel_size`` grid with the same
+    origin, orientation and bounding box (linear interpolation, float32), save it
+    gzipped to ``dst``, then delete ``src``.
+
+    Volumes are resampled one at a time, so an uncompressed ``src`` is
+    memory-mapped and never fully loaded. ``dst`` is written to a temporary file
+    and renamed, so an interrupted run never leaves a partial ``dst``.
+    """
+    from scipy import ndimage
+
+    img = nibabel.load(src)
+    zooms = np.array(img.header.get_zooms()[:3])
+    shape = tuple(int(n) for n in np.ceil(np.array(img.shape[:3]) * zooms / voxel_size))
+    affine = img.affine.copy()
+    affine[:3, :3] = img.affine[:3, :3] / zooms * voxel_size  # same axes, new spacing
+    vox_dst_to_src = np.linalg.inv(img.affine) @ affine
+    out = np.empty(shape + img.shape[3:], dtype=np.float32)
+    for t in range(img.shape[3]):
+        vol = np.asarray(img.dataobj[..., t], dtype=np.float32)
+        out[..., t] = ndimage.affine_transform(
+            vol, vox_dst_to_src[:3, :3], offset=vox_dst_to_src[:3, 3],
+            output_shape=shape, order=1, mode="constant", cval=0.0,
+        )
+    header = img.header.copy()
+    header.set_data_dtype(np.float32)
+    small = nibabel.Nifti1Image(out, affine, header)
+    small.header.set_zooms((voxel_size,) * 3 + tuple(img.header.get_zooms()[3:]))
+    tmp = dst.with_name(dst.name + ".tmp.nii.gz")
+    nibabel.save(small, tmp)
+    tmp.rename(dst)
+    src.unlink()
+
+
 class Pereira2020Disentangling(_BidsEegFmri):
     """Confidence EEG-fMRI: simultaneous EEG-fMRI during perceptual decisions and confidence reports.
 
@@ -319,7 +353,10 @@ class Pereira2020Disentangling(_BidsEegFmri):
           (-2 to 2 s around each response), all runs merged in one file per
           subject: each epoch is an Eeg event (``preproc="authors"``) placed at
           its time in the raw EEG, so EEG is only available around responses
-        - Preprocessed fMRI (``derivatives/fmriprep``) is not downloaded
+        - Authors' preprocessed fMRI (``derivatives/fmriprep``, MNI, 1.5 mm,
+          uncompressed, 3.2 GB per run, ~370 GB in all) is downloaded one run at
+          a time, resampled to 2 mm (91 x 109 x 91, same bounding box), gzipped
+          to ``*_res-2mm_preproc.nii.gz`` and the original deleted
         - The BrainVision headers reference the original file names; a fixed copy
           is written to ``fixed_vhdr/`` on load
         - Events: Eeg, Fmri, Stimulus (one per trial, with ``trial_type``,
@@ -346,17 +383,63 @@ class Pereira2020Disentangling(_BidsEegFmri):
     )
     OPENNEURO_ID: tp.ClassVar[str] = "ds002158"
     # anat/fmap are not used (and sub-26's T1w returns HTTP 404 on OpenNeuro)
+    # fmriprep is fetched run by run in _download (too large to hold at once)
     DOWNLOAD_EXCLUDE: tp.ClassVar[tuple[str, ...]] = (
-        "derivatives/",
+        "derivatives/fmriprep",
         "sub-*/ses-*/anat",
         "sub-*/ses-*/fmap",
     )
+    FMRI_VOXEL_SIZE: tp.ClassVar[float] = 2.0
+
+    def _fmriprep_file(self, timeline: dict[str, tp.Any], suffix: str) -> Path:
+        folder = self._bids_root() / "derivatives" / "fmriprep"
+        folder = folder / self._folder(timeline, "func").relative_to(self._bids_root())
+        return folder / f"{self._prefix(timeline)}_{suffix}"
+
+    def _resampled_suffix(self) -> str:
+        return f"res-{self.FMRI_VOXEL_SIZE:g}mm_preproc.nii.gz"
+
+    def _download(self, overwrite: bool = False, resample: bool = True) -> None:
+        import openneuro
+
+        super()._download(overwrite=overwrite)
+        for bold in sorted(self._bids_root().glob("sub-*/ses-*/func/*_bold.nii*")):
+            entities = dict(re.findall(r"(sub|ses|task|run)-([a-zA-Z0-9]+)", bold.name))
+            timeline = {_ENTITIES[k]: v for k, v in entities.items()}
+            dst = self._fmriprep_file(timeline, self._resampled_suffix())
+            if dst.exists() and not overwrite:
+                continue
+            src = self._fmriprep_file(timeline, "preproc.nii")
+            if not src.exists():
+                rel = src.relative_to(self._bids_root()).as_posix()
+                logger.info("Downloading %s", rel)
+                openneuro.download(
+                    dataset=self.OPENNEURO_ID, target_dir=self._bids_root(), include=[rel]
+                )
+            if not src.exists():
+                logger.warning("%s: no fMRIPrep BOLD on OpenNeuro for %s",
+                               self.__class__.__name__, timeline)
+                continue
+            if resample:
+                logger.info("Resampling %s to %g mm", src.name, self.FMRI_VOXEL_SIZE)
+                _resample_bold(src, dst, self.FMRI_VOXEL_SIZE)
 
     def _epochs_file(self, timeline: dict[str, tp.Any]) -> Path:
         tl = {k: v for k, v in timeline.items() if k != "run"}  # one file for all runs
         folder = self._bids_root() / "derivatives" / "eegprep"
         folder = folder / self._folder(tl, "eeg").relative_to(self._bids_root())
         return folder / f"{self._prefix(tl)}_eeg_preproc.set"
+
+    def _bold_file(self, timeline: dict[str, tp.Any]) -> Path:
+        """Authors' fMRIPrep BOLD (MNI, same volumes as the raw), resampled to
+        FMRI_VOXEL_SIZE if available, else the original 1.5 mm, else the raw BOLD"""
+        for suffix in (self._resampled_suffix(), "preproc.nii"):
+            fp = self._fmriprep_file(timeline, suffix)
+            if fp.exists():
+                return fp
+        logger.warning("%s: no fMRIPrep BOLD for %s, using the raw (native space)",
+                       self.__class__.__name__, timeline)
+        return super()._bold_file(timeline)
 
     def _preproc_eeg_events(self, timeline: dict[str, tp.Any]) -> list[dict[str, tp.Any]]:
         set_fp = self._epochs_file(timeline)
@@ -1331,6 +1414,13 @@ class VanDerMeer2016Eyes(_BidsEegFmri):
             timeline = {_ENTITIES[k]: v for k, v in entities.items()}
             if self._eeg_file(timeline) is not None:
                 yield timeline
+
+    def _bold_file(self, timeline: dict[str, tp.Any]) -> Path:
+        """Authors' SPM-normalised BOLD (MNI, 3 mm), same volumes as the raw BOLD.
+        Its NIfTI header has TR 0: the TR comes from the raw BOLD json."""
+        sub, acq = timeline["subject"], timeline["acquisition"]
+        name = f"sub-{sub}_task-eoec_acq-{acq}_space-MNI_bold.nii"
+        return self._bids_root() / "derivatives" / "normalized" / f"sub-{sub}" / "func" / name
 
     def _preproc_eeg_events(self, timeline: dict[str, tp.Any]) -> list[dict[str, tp.Any]]:
         pre_fp = self._preproc_eeg_file(timeline)
